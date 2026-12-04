@@ -41,7 +41,7 @@ An all-in-one ComfyUI custom node for refining **faces and dual hands** in **Min
 2. Drop a video onto the preview stage or click **Browse**.
 3. *(Optional)* Drag the blue trim handles (or `Shift + Click` on the trim bar) to refine only a specific segment. Enable **`17k+5`** to snap the range to MiniMax-H3's frame grid.
 4. *(Multi-person videos)* Click **Scan Faces** in the **Models & Refine** tab and pick the target face (`#1`, `#2`, ...). Both face and hand passes will track that subject.
-5. Adjust **Face Denoise** (default `0.20`), **Hand Denoise** (default `0.30`), **Mask Feather** (default `6`), and **Steps** (default `4` for turbo setups), then queue the workflow.
+5. Adjust **Face Denoise** (default `0.20`), **Hand Denoise** (default `0.22`), **Mask Feather** (default `6`), and **Steps** (default `4` for turbo setups), then queue the workflow.
 6. Connect `images`, `audio`, and `fps` to your video save/preview nodes, and optionally inspect `compare_images` and `preview`.
 
 ---

@@ -8,7 +8,7 @@ const PROP_IO_KEY = "h3r_io_collapsed";
 const RAW_WIDGET_NAMES = [
     "target_mode", "face_detector", "hand_detector", "sam_model_name",
     "face_canvas_size", "hand_canvas_size",
-    "steps", "sampler_name", "scheduler", "seed",
+    "steps", "sampler_name", "scheduler", "seed", "control_after_generate",
     "face_denoise", "hand_denoise", "face_prompt", "hand_prompt", "ui_state",
 ];
 const RAW_WIDGET_SET = new Set(RAW_WIDGET_NAMES);
@@ -1624,7 +1624,7 @@ app.registerExtension({
                 (v) => { if (wHandCanvas) wHandCanvas.value = v; }
             );
             const fFaceDen = makeNumField("Face Denoise", 0, 1, 0.01, () => wFaceDen?.value ?? 0.20, (v) => { if (wFaceDen) wFaceDen.value = v; }, 4);
-            const fHandDen = makeNumField("Hand Denoise", 0, 1, 0.01, () => wHandDen?.value ?? 0.30, (v) => { if (wHandDen) wHandDen.value = v; }, 4);
+            const fHandDen = makeNumField("Hand Denoise", 0, 1, 0.01, () => wHandDen?.value ?? 0.22, (v) => { if (wHandDen) wHandDen.value = v; }, 4);
             const fConf = makeNumField("Detect Confidence", 0.05, 0.95, 0.05, () => state.confidence, (v) => { state.confidence = v; });
             const fFeather = makeNumField("Mask Feather (px)", 0, 32, 2, () => state.feather, (v) => { state.feather = v; });
 
@@ -1717,6 +1717,8 @@ app.registerExtension({
             const updateSeedBtn = () => {
                 const isRand = (state.seed_mode || "randomize") !== "fixed";
                 state.seed_mode = isRand ? "randomize" : "fixed";
+                const wCtrl = findWidget(node, "control_after_generate");
+                if (wCtrl) wCtrl.value = "fixed";
                 seedShuffleBtn.classList.toggle("active", isRand);
                 seedShuffleBtn.title = isRand
                     ? "Auto-randomize ON (click to fix seed, Shift+click to roll now)"
@@ -1930,7 +1932,7 @@ app.registerExtension({
                 fFaceCanvas.el.value = wFaceCanvas?.value || "512";
                 fHandCanvas.el.value = wHandCanvas?.value || "768";
                 fFaceDen.setDisplay(wFaceDen?.value ?? 0.20);
-                fHandDen.setDisplay(wHandDen?.value ?? 0.30);
+                fHandDen.setDisplay(wHandDen?.value ?? 0.22);
                 fConf.setDisplay(state.confidence);
                 fFeather.setDisplay(state.feather);
                 fpTa.value = wFacePrompt?.value || "";

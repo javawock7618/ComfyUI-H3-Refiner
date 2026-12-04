@@ -835,9 +835,9 @@
         862279536,
         "randomize",
         0.2,
-        0.3,
+        0.22,
         "Keep the facial identity of Picture 1 while strictly matching the exact mouth movement, expression, and head pose of the video, natural skin detail, sharp eyes",
-        "keep exact hand position, wrist alignment, sleeve and background of the video, refine into anatomically correct natural five fingers, smooth motion",
+        "strictly preserve the exact hand pose, finger curl, closed fist or open hand shape, wrist alignment, and background of the video, subtly clarify existing hand details with natural anatomy, do not open closed fists or spread fingers",
         "{\"video_path\": \"\", \"range_mode\": \"all\", \"trim_start\": 0, \"trim_end\": 1, \"snap_grid\": true, \"confidence\": 0.35, \"feather\": 6, \"compare_tile_size\": 256, \"target_face\": null, \"seed_mode\": \"randomize\", \"io_collapsed\": true, \"active_tab\": \"refine\", \"nodeSize\": [480, 620]}",
         ""
       ],
@@ -854,9 +854,9 @@
         "seed": 862279536,
         "control_after_generate": "randomize",
         "face_denoise": 0.2,
-        "hand_denoise": 0.3,
+        "hand_denoise": 0.22,
         "face_prompt": "Keep the facial identity of Picture 1 while strictly matching the exact mouth movement, expression, and head pose of the video, natural skin detail, sharp eyes",
-        "hand_prompt": "keep exact hand position, wrist alignment, sleeve and background of the video, refine into anatomically correct natural five fingers, smooth motion",
+        "hand_prompt": "strictly preserve the exact hand pose, finger curl, closed fist or open hand shape, wrist alignment, and background of the video, subtly clarify existing hand details with natural anatomy, do not open closed fists or spread fingers",
         "ui_state": "{\"video_path\": \"\", \"range_mode\": \"all\", \"trim_start\": 0, \"trim_end\": 1, \"snap_grid\": true, \"confidence\": 0.35, \"feather\": 6, \"compare_tile_size\": 256, \"target_face\": null, \"seed_mode\": \"randomize\", \"io_collapsed\": true, \"active_tab\": \"refine\", \"nodeSize\": [480, 620]}",
         "h3_refiner_ui": ""
       },

@@ -38,9 +38,9 @@ _VIDEO_EXTS = (
 _FACE_CROP_FACTOR = 2.5
 _HAND_CROP_FACTOR = 3.0
 _FACE_SMOOTH = 21
-_HAND_SMOOTH = 9
+_HAND_SMOOTH = 5
 _FACE_MASK_DILATION = 16
-_HAND_MASK_DILATION = 10
+_HAND_MASK_DILATION = 6
 _COLOUR_MATCH = 0.90
 _EDGE_FADE_FRAMES = 4
 _FIXED_CFG = 1.0
@@ -470,6 +470,16 @@ def _affine_crop(img: torch.Tensor, box: tuple, cw: int, ch: int) -> torch.Tenso
     grid = F.affine_grid(theta, (1, 3, int(ch), int(cw)), align_corners=False)
     out = F.grid_sample(src, grid, mode="bilinear", padding_mode="border", align_corners=False)
     return out.movedim(1, -1).to(img.dtype)
+
+
+def _dilate_mask(mask: torch.Tensor, radius: int) -> torch.Tensor:
+    """Separable 2D square dilation via 1D max_pool2d (mathematically identical to (2r+1)x(2r+1), up to 48x faster)."""
+    r = int(radius)
+    if r <= 0:
+        return mask
+    k = 2 * r + 1
+    m = F.max_pool2d(mask, (1, k), stride=1, padding=(0, r))
+    return F.max_pool2d(m, (k, 1), stride=1, padding=(r, 0))
 
 
 def _gaussian_blur_mask(mask: torch.Tensor, feather: int) -> torch.Tensor:
@@ -1222,18 +1232,33 @@ def _filter_hands_for_target_face(
     return filtered, kept_cnt, total_cnt
 
 
-def _track_dual_hands(all_boxes: list) -> list[list]:
-    """Track up to 2 independent hands (Hand 1 / Hand 2) with wide motion reach."""
+def _track_dual_hands(all_boxes: list, face_seq: list | None = None) -> list[list]:
+    """Track up to 2 independent hands (Hand 1 = viewer-left, Hand 2 = viewer-right)
+    with face-midline side affinity so tracks don't swap across the torso mid-clip.
+    """
     B = len(all_boxes)
     tracks = [[None] * B, [None] * B]
     last = [None, None]
     last_i = [-1, -1]
+
+    def _side_of(box, mid_x):
+        if mid_x is None:
+            return None
+        cx = (box[0] + box[2]) * 0.5
+        return 0 if cx <= mid_x else 1
 
     for i in range(B):
         boxes = list(all_boxes[i])
         if not boxes:
             continue
         boxes.sort(key=lambda q: (q[0] + q[2]) * 0.5)
+
+        mid_x = None
+        face_h = 0.0
+        if face_seq is not None and i < len(face_seq) and face_seq[i] is not None:
+            fb = face_seq[i]
+            mid_x = (fb[0] + fb[2]) * 0.5
+            face_h = max(float(fb[3]) - float(fb[1]), 12.0)
 
         active_tracks = [t for t in (0, 1) if last[t] is not None]
         used_boxes = set()
@@ -1247,6 +1272,11 @@ def _track_dual_hands(all_boxes: list) -> list[list]:
                 d = ((cx - last[t][0]) ** 2 + (cy - last[t][1]) ** 2) ** 0.5
                 if d <= reach:
                     cost = d + abs(_box_size(b, "hand") - last[t][2]) * 0.8
+                    # Mild side-consistency penalty when face midline is known so left/right don't swap
+                    if mid_x is not None:
+                        b_side = _side_of(b, mid_x)
+                        if b_side is not None and b_side != t:
+                            cost += max(face_h * 0.65, last[t][2] * 0.9)
                     pairs.append((cost, t, bi))
         pairs.sort(key=lambda x: x[0])
 
@@ -1264,9 +1294,12 @@ def _track_dual_hands(all_boxes: list) -> list[list]:
         for bi, b in enumerate(boxes):
             if bi in used_boxes:
                 continue
-            free_t = next((t for t in (0, 1) if t not in assigned_tracks and last[t] is None), None)
+            pref_side = _side_of(b, mid_x)
+            cand_order = [pref_side, 1 - pref_side] if pref_side in (0, 1) else [0, 1]
+            free_t = next((t for t in cand_order if t not in assigned_tracks and last[t] is None), None)
             if free_t is None:
-                free_t = next((t for t in (0, 1) if t not in assigned_tracks and (i - last_i[t]) > 12), None)
+                # Re-acquire a track that has been absent for > 10 frames (prefer matching side)
+                free_t = next((t for t in cand_order if t not in assigned_tracks and (i - last_i[t]) > 10), None)
             if free_t is not None:
                 tracks[free_t][i] = b
                 last[free_t] = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5, _box_size(b, "hand"))
@@ -1325,18 +1358,49 @@ def _build_track_dict(images: torch.Tensor, raw_boxes_per_frame: list, target_ty
     raw_bw = _interp_gaps(bw_arr, valid)
     raw_bh = _interp_gaps(bh_arr, valid)
 
+    raw_sz = _interp_gaps(sz, valid)
     if target_type == "hand":
         tight_cx, tight_cy = raw_cx, raw_cy
         tight_bw, tight_bh = raw_bw, raw_bh
+        # Segment hand trajectory across long gaps (> 8 frames, e.g., shot cuts or hidden stretches)
+        # so smoothing never drags the crop off the hand near cut boundaries
+        det_idx_s = np.nonzero(valid)[0]
+        segs = []
+        if len(det_idx_s) > 0:
+            seg_a = 0
+            for k in range(len(det_idx_s) - 1):
+                if (det_idx_s[k + 1] - det_idx_s[k]) > 8:
+                    mid = int((det_idx_s[k] + det_idx_s[k + 1]) // 2)
+                    segs.append((seg_a, mid))
+                    seg_a = mid
+            segs.append((seg_a, B))
+        else:
+            segs = [(0, B)]
+
+        cx = raw_cx.copy()
+        cy = raw_cy.copy()
+        sz = raw_sz.copy()
+        for a, b in segs:
+            if valid[a:b].any():
+                # Interpolate & smooth strictly within this segment (no cross-cut bleed)
+                seg_cx = _interp_gaps(cx[a:b], valid[a:b])
+                seg_cy = _interp_gaps(cy[a:b], valid[a:b])
+                seg_sz = _interp_gaps(sz[a:b], valid[a:b])
+                tight_cx[a:b] = seg_cx
+                tight_cy[a:b] = seg_cy
+                tight_bw[a:b] = _interp_gaps(bw_arr[a:b], valid[a:b])
+                tight_bh[a:b] = _interp_gaps(bh_arr[a:b], valid[a:b])
+                cx[a:b] = _smooth(seg_cx, smooth_w, "savgol")
+                cy[a:b] = _smooth(seg_cy, smooth_w, "savgol")
+                sz[a:b] = _smooth(seg_sz, size_smooth_w, "savgol")
     else:
         tight_cx = _smooth(raw_cx, 3)
         tight_cy = _smooth(raw_cy, 3)
         tight_bw = _smooth(raw_bw, 5)
         tight_bh = _smooth(raw_bh, 5)
-
-    cx = _smooth(raw_cx, smooth_w, "savgol")
-    cy = _smooth(raw_cy, smooth_w, "savgol")
-    sz = _smooth(_interp_gaps(sz, valid), size_smooth_w, "savgol")
+        cx = _smooth(raw_cx, smooth_w, "savgol")
+        cy = _smooth(raw_cy, smooth_w, "savgol")
+        sz = _smooth(raw_sz, size_smooth_w, "savgol")
 
     if canvas_size_opt == "512":
         cw = ch = 512
@@ -1545,6 +1609,7 @@ def _run_h3_crop_refine(
     scheduler: str,
     seed: int,
     ref_image=None,
+    spatial_masks=None,
     progress_cb=None,
 ) -> torch.Tensor:
     crops = track["crops"]
@@ -1653,15 +1718,17 @@ def _run_h3_crop_refine(
     av_latent = dict(av_latent)
     av_latent["samples"] = comfy.nested_tensor.NestedTensor(tuple(members))
 
-    # Per-frame denoise mask scaled by target size (with undetected hand frames zeroed)
+    # Per-frame denoise mask scaled by target size (with undetected hand frames zeroed
+    # and soft spatial background anchoring for hands so shadows/horizon stay locked)
     work_model = _patch_h3_model_for_mask(model)
     is_hand = track["target_type"] == "hand"
-    px_small = 20.0 if is_hand else 30.0
-    px_large = 90.0 if is_hand else 120.0
+    px_small = 25.0 if is_hand else 30.0
+    px_large = 150.0 if is_hand else 120.0
+    min_mult = 0.60 if is_hand else 0.40
     cf = max(float(track["crop_factor"]), 1e-6)
     sizes = np.array([b[3] / cf for b in track["boxes"]], dtype=np.float64)
     t = np.clip((sizes - px_small) / max(px_large - px_small, 1e-6), 0.0, 1.0)
-    mult = np.clip(_smooth(1.0 + (0.40 - 1.0) * t, 9), 0.25, 1.0)
+    mult = np.clip(_smooth(1.0 + (min_mult - 1.0) * t, 9), 0.55 if is_hand else 0.25, 1.0)
 
     det_flags = track.get("detected")
     if is_hand and det_flags and len(det_flags) == len(mult):
@@ -1677,7 +1744,32 @@ def _run_h3_crop_refine(
     s = torch.from_numpy(mult).float().view(1, 1, -1)
     s = F.interpolate(s, size=int(tgt_t), mode="linear", align_corners=True)
     s = s.view(1, 1, int(tgt_t), 1, 1).to(video_tmpl.device, torch.float32)
-    vmask = s.expand(video_tmpl.shape[0], video_tmpl.shape[1], tgt_t, video_tmpl.shape[-2], video_tmpl.shape[-1]).contiguous()
+
+    tgt_h, tgt_w = int(video_tmpl.shape[-2]), int(video_tmpl.shape[-1])
+    if is_hand and spatial_masks is not None and int(spatial_masks.shape[0]) > 0:
+        # Build soft spatial mask: 1.0 around the hand, 0.25 in surrounding background
+        # so H3 keeps sand shadows, ocean horizon, and clothing anchored in place
+        sm = spatial_masks.float()
+        if sm.shape[0] < total_f:
+            sm = torch.cat([sm, sm[-1:].repeat(total_f - sm.shape[0], 1, 1)], dim=0)
+        elif sm.shape[0] > total_f:
+            sm = sm[:total_f]
+        # Downsample to latent grid FIRST (avoids huge 49x49 CPU max_pool2d bottleneck!),
+        # then dilate on the compact latent grid (k=5 ~= 32px in 768px space) and soften.
+        sm_lat = F.interpolate(
+            sm.unsqueeze(0).unsqueeze(0),  # [1, 1, T, ch, cw]
+            size=(int(tgt_t), tgt_h, tgt_w),
+            mode="trilinear",
+            align_corners=False,
+        )
+        sm_lat_2d = sm_lat.squeeze(0).permute(1, 0, 2, 3).to(video_tmpl.device, torch.float32)  # [tgt_t, 1, tgt_h, tgt_w]
+        sm_lat_2d = F.max_pool2d(sm_lat_2d, 5, stride=1, padding=2)
+        sm_lat_2d = _gaussian_blur_mask(sm_lat_2d, 2).clamp(0, 1)
+        sm_lat = sm_lat_2d.permute(1, 0, 2, 3).unsqueeze(0)
+        spatial_weight = 0.25 + 0.75 * sm_lat
+        vmask = (s * spatial_weight).expand(video_tmpl.shape[0], video_tmpl.shape[1], tgt_t, tgt_h, tgt_w).contiguous()
+    else:
+        vmask = s.expand(video_tmpl.shape[0], video_tmpl.shape[1], tgt_t, tgt_h, tgt_w).contiguous()
     audio_zero = torch.zeros_like(members[1]) if len(members) > 1 else None
     av_latent["noise_mask"] = comfy.nested_tensor.NestedTensor(
         (vmask.to(video_tmpl.dtype),) + ((audio_zero,) if audio_zero is not None else ())
@@ -1803,13 +1895,18 @@ def _compute_sam_masks(
                     continue
                 img_bgr = _to_bgr_u8(crops[i])
                 pt_xy = [[int(rx + rw * 0.5), int(ry + rh * 0.5)]]
+                is_hand_prompt = track.get("target_type") == "hand"
                 try:
-                    try:
-                        res = builtin_obj.predict(
-                            img_bgr, bboxes=[bbox], points=[pt_xy], labels=[[1]], device=dev_arg, verbose=False
-                        )[0]
-                    except Exception:
+                    if is_hand_prompt:
+                        # For irregular/curved hands, bbox-only avoids forcing a positive point onto background gaps (e.g. ocean/sand)
                         res = builtin_obj.predict(img_bgr, bboxes=[bbox], device=dev_arg, verbose=False)[0]
+                    else:
+                        try:
+                            res = builtin_obj.predict(
+                                img_bgr, bboxes=[bbox], points=[pt_xy], labels=[[1]], device=dev_arg, verbose=False
+                            )[0]
+                        except Exception:
+                            res = builtin_obj.predict(img_bgr, bboxes=[bbox], device=dev_arg, verbose=False)[0]
                     if getattr(res, "masks", None) is not None and len(res.masks.data) > 0:
                         m = res.masks.data[0].detach().float().cpu()
                         if m.shape[-2:] != (ch, cw):
@@ -1852,13 +1949,34 @@ def _compute_sam_masks(
                 pass
             mm.soft_empty_cache()
 
+    is_hand_sam = track.get("target_type") == "hand"
+    yy_g = torch.arange(ch, dtype=torch.float32).view(-1, 1)
+    xx_g = torch.arange(cw, dtype=torch.float32).view(1, -1)
+
     for i in range(B):
+        rx, ry, rw, rh = rects[i]
+        rcx, rcy = rx + rw * 0.5, ry + rh * 0.5
+        rect_area = max(1.0, rw * rh)
+
         if masks[i].max() <= 0:
-            rx, ry, rw, rh = rects[i]
+            radx, rady = max(rw * 0.55, 4.0), max(rh * 0.55, 4.0)
+            masks[i] = (((xx_g - rcx) / radx) ** 2 + ((yy_g - rcy) / rady) ** 2 <= 1.0).float()
+        elif is_hand_sam:
+            # 1) Clip runaway SAM leaks (e.g. grabbing entire torso, float, or ocean)
+            m_area = float(masks[i].sum().item())
+            if m_area > rect_area * 3.8 or m_area > float(ch * cw) * 0.55:
+                clip_rx, clip_ry = max(rw * 0.85, 16.0), max(rh * 0.85, 16.0)
+                clip_ell = (((xx_g - rcx) / clip_rx) ** 2 + ((yy_g - rcy) / clip_ry) ** 2 <= 1.0).float()
+                masks[i] = masks[i] * clip_ell
+
+            # 2) Recover missed/fragmented SAM masks on motion-blurred hands
             x0, y0 = max(0, int(rx)), max(0, int(ry))
             x1, y1 = min(cw, int(rx + rw)), min(ch, int(ry + rh))
-            if x1 > x0 and y1 > y0:
-                masks[i, y0:y1, x0:x1] = 1.0
+            in_rect = float(masks[i, y0:y1, x0:x1].sum().item()) if (x1 > x0 and y1 > y0) else 0.0
+            if in_rect < rect_area * 0.16:
+                radx, rady = max(rw * 0.42, 4.0), max(rh * 0.42, 4.0)
+                inner_ell = (((xx_g - rcx) / radx) ** 2 + ((yy_g - rcy) / rady) ** 2 <= 1.0).float()
+                masks[i] = torch.maximum(masks[i], inner_ell)
 
     # Temporal smoothing for face only (hands stay 1-frame crisp to avoid trailing ghost masks)
     eff_ts = 1 if track.get("target_type") == "hand" else int(temporal_smooth)
@@ -1887,6 +2005,7 @@ def _stitch_back(
     cw, ch = track["canvas"]
     W, H = track["src_size"]
     rects = track["target_rect"]
+    is_hand = track.get("target_type") == "hand"
 
     try:
         dev = mm.get_torch_device()
@@ -1907,6 +2026,7 @@ def _stitch_back(
         mag = ch / max(bh_mid, 1.0)
         f_can = max(1, min(int(round(feather * mag)), ch // 3))
 
+        ring_can = None
         if masks is not None:
             mk = masks[c0:c1].to(dev).float()
             mk = (
@@ -1914,21 +2034,60 @@ def _stitch_back(
                 if mk.shape[-2:] != (ch, cw)
                 else mk.unsqueeze(1)
             )
-            if mask_dilation > 0:
-                k = 2 * int(mask_dilation) + 1
-                mk = F.max_pool2d(mk, k, stride=1, padding=k // 2)
-            mask_can = (_gaussian_blur_mask(mk, f_can) * edge_guard).clamp(0, 1)
+            if is_hand:
+                # Tight hand core + smooth outward feather:
+                # Keep actual SAM hand pixels (`mk`) at 1.0, dilate modestly (`hand_dil`) for fingertips,
+                # and feather smoothly into surrounding background without creating a hard oval cutoff.
+                hand_dil = max(4, min(int(mask_dilation), 7))
+                f_hand = max(3, min(int(round(min(float(feather), 2.5) * mag)), 16))
+                mk_dil = _dilate_mask(mk, hand_dil)
+                blur_outer = _gaussian_blur_mask(mk_dil, f_hand)
+                core_solid = _gaussian_blur_mask(mk, 3)
+                mask_can = (torch.maximum(blur_outer, core_solid) * edge_guard).clamp(0, 1)
+                # Background ring strictly outside the hand mask for tint-free colour matching
+                r_out = _dilate_mask(mk_dil, 48)
+                r_in = _dilate_mask(mk_dil, 16)
+                ring_can = ((r_out - r_in).clamp(0, 1) * edge_guard).clamp(0, 1)
+            else:
+                if mask_dilation > 0:
+                    mk = _dilate_mask(mk, int(mask_dilation))
+                mask_can = (_gaussian_blur_mask(mk, f_can) * edge_guard).clamp(0, 1)
         else:
-            mask_can = (
-                torch.cat(
-                    [
-                        _ellipse_mask(ch, cw, rects[i], int(mask_dilation), f_can, dev, torch.float32)
-                        for i in range(c0, c1)
-                    ],
-                    dim=0,
-                )
-                * edge_guard
-            ).clamp(0, 1)
+            if is_hand:
+                hand_dil = max(4, min(int(mask_dilation), 7))
+                f_hand = max(3, min(int(round(min(float(feather), 2.5) * mag)), 16))
+                mask_can = (
+                    torch.cat(
+                        [
+                            _ellipse_mask(ch, cw, rects[i], hand_dil, f_hand, dev, torch.float32)
+                            for i in range(c0, c1)
+                        ],
+                        dim=0,
+                    )
+                    * edge_guard
+                ).clamp(0, 1)
+                ring_can = (
+                    torch.cat(
+                        [
+                            (_ellipse_mask(ch, cw, rects[i], hand_dil + 48, 0, dev, torch.float32)
+                             - _ellipse_mask(ch, cw, rects[i], hand_dil + 16, 0, dev, torch.float32)).clamp(0, 1)
+                            for i in range(c0, c1)
+                        ],
+                        dim=0,
+                    )
+                    * edge_guard
+                ).clamp(0, 1)
+            else:
+                mask_can = (
+                    torch.cat(
+                        [
+                            _ellipse_mask(ch, cw, rects[i], int(mask_dilation), f_can, dev, torch.float32)
+                            for i in range(c0, c1)
+                        ],
+                        dim=0,
+                    )
+                    * edge_guard
+                ).clamp(0, 1)
 
         patch_can = refined_crops[c0:c1, ..., :3].to(dev).movedim(-1, 1).float()
 
@@ -1944,14 +2103,26 @@ def _stitch_back(
         base_chw = out[c0:c1].to(dev).movedim(-1, 1).float()
 
         if colour_match > 0.0:
-            wsum = m_chw.sum(dim=(2, 3), keepdim=True).clamp_min(1e-6)
-            bmu = (base_chw * m_chw).sum(dim=(2, 3), keepdim=True) / wsum
-            pmu = (patch_chw * m_chw).sum(dim=(2, 3), keepdim=True) / wsum
-            bsd = (((base_chw - bmu) ** 2 * m_chw).sum(dim=(2, 3), keepdim=True) / wsum).sqrt().clamp_min(1e-4)
-            psd = (((patch_chw - pmu) ** 2 * m_chw).sum(dim=(2, 3), keepdim=True) / wsum).sqrt().clamp_min(1e-4)
-            gain = (bsd / psd).clamp(0.75, 1.35)
-            adj = (patch_chw - pmu) * gain + bmu
-            patch_chw = (patch_chw + (adj - patch_chw) * float(colour_match)).clamp(0, 1)
+            if is_hand and ring_can is not None:
+                # For hands, measure colour/exposure shift ONLY on the surrounding background ring
+                # (prevents sharpened/thinner fingers from biasing the mean and tinting sand/sky pink!)
+                r_chw = F.grid_sample(ring_can.to(dev), grid, mode="bilinear", padding_mode="zeros", align_corners=False).clamp(0, 1)
+                rsum = r_chw.sum(dim=(2, 3), keepdim=True)
+                valid_r = (rsum > 16.0).to(r_chw.dtype)
+                rsum_safe = rsum.clamp_min(1e-6)
+                rbmu = (base_chw * r_chw).sum(dim=(2, 3), keepdim=True) / rsum_safe
+                rpmu = (patch_chw * r_chw).sum(dim=(2, 3), keepdim=True) / rsum_safe
+                delta = ((rbmu - rpmu).clamp(-0.08, 0.08)) * valid_r
+                patch_chw = (patch_chw + delta * float(colour_match)).clamp(0, 1)
+            else:
+                wsum = m_chw.sum(dim=(2, 3), keepdim=True).clamp_min(1e-6)
+                bmu = (base_chw * m_chw).sum(dim=(2, 3), keepdim=True) / wsum
+                pmu = (patch_chw * m_chw).sum(dim=(2, 3), keepdim=True) / wsum
+                bsd = (((base_chw - bmu) ** 2 * m_chw).sum(dim=(2, 3), keepdim=True) / wsum).sqrt().clamp_min(1e-4)
+                psd = (((patch_chw - pmu) ** 2 * m_chw).sum(dim=(2, 3), keepdim=True) / wsum).sqrt().clamp_min(1e-4)
+                gain = (bsd / psd).clamp(0.75, 1.35)
+                adj = (patch_chw - pmu) * gain + bmu
+                patch_chw = (patch_chw + (adj - patch_chw) * float(colour_match)).clamp(0, 1)
 
         wv = torch.ones((n, 1, 1, 1), device=dev, dtype=torch.float32)
         for j, i in enumerate(range(c0, c1)):
@@ -2060,13 +2231,13 @@ class ComfyUIH3Refiner:
                 "scheduler": (schedulers, {"default": "simple" if "simple" in schedulers else schedulers[0]}),
                 "seed": ("INT", {"default": 0, "min": 0, "max": 0xFFFFFFFFFFFFFFFF}),
                 "face_denoise": ("FLOAT", {"default": 0.20, "min": 0.0, "max": 1.0, "step": 0.01}),
-                "hand_denoise": ("FLOAT", {"default": 0.30, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "hand_denoise": ("FLOAT", {"default": 0.22, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "face_prompt": ("STRING", {
                     "default": "Keep the facial identity of Picture 1 while strictly matching the exact mouth movement, expression, and head pose of the video, natural skin detail, sharp eyes",
                     "multiline": True,
                 }),
                 "hand_prompt": ("STRING", {
-                    "default": "keep exact hand position, wrist alignment, sleeve and background of the video, refine into anatomically correct natural five fingers, smooth motion",
+                    "default": "strictly preserve the exact hand pose, finger curl, closed fist or open hand shape, wrist alignment, and background of the video, subtly clarify existing hand details with natural anatomy, do not open closed fists or spread fingers",
                     "multiline": True,
                 }),
                 "ui_state": ("STRING", {"default": "{}", "multiline": False}),
@@ -2266,7 +2437,8 @@ class ComfyUIH3Refiner:
                 report_lines.append(
                     f"hands_filter: linked to {target_face_cfg.get('label', target_face_id)} (kept {kept_h}/{total_h} detections)"
                 )
-            hand_tracks_raw = _track_dual_hands(hand_boxes)
+            ref_face_seq = target_face_seq if target_face_seq is not None else (face_seq if "face_seq" in locals() else None)
+            hand_tracks_raw = _track_dual_hands(hand_boxes, face_seq=ref_face_seq)
             hand_colors = [(0.0, 0.85, 1.0), (1.0, 0.3, 0.85)]
 
             if not hand_tracks_raw:
@@ -2275,7 +2447,7 @@ class ComfyUIH3Refiner:
                 n_h = len(hand_tracks_raw)
                 for hi, h_seq in enumerate(hand_tracks_raw):
                     h_track = _build_track_dict(
-                        work_range, h_seq, "hand", _HAND_CROP_FACTOR, hand_canvas_size, _HAND_SMOOTH, 19
+                        work_range, h_seq, "hand", _HAND_CROP_FACTOR, hand_canvas_size, _HAND_SMOOTH, 11
                     )
                     if h_track is None:
                         continue
@@ -2308,6 +2480,7 @@ class ComfyUIH3Refiner:
                         scheduler=scheduler,
                         seed=seed + 101 * (hi + 1),
                         ref_image=None,
+                        spatial_masks=sam_m,
                         progress_cb=_cb_hand,
                     )
                     h_lbl = "HAND" if n_h == 1 else f"HAND {hi + 1}"
