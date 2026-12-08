@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-h3-refiner"
 description = "All-in-one face and dual-hand video refinement custom node for MiniMax-H3 in ComfyUI."
-version = "0.1.1"
+version = "0.1.2"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
