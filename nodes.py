@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import inspect
 import json
 import os
@@ -44,6 +45,7 @@ _HAND_MASK_DILATION = 6
 _COLOUR_MATCH = 0.90
 _EDGE_FADE_FRAMES = 4
 _FIXED_CFG = 1.0
+_REFINE_MAX_SHIFT = 5.0
 
 _GLYPHS = {
     "A": ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
@@ -1330,12 +1332,76 @@ def _detect_clip(images: torch.Tensor, detector_name: str, conf: float):
     return all_boxes, all_confs
 
 
+def _detect_scene_cuts(images: torch.Tensor, min_gap: int = 6) -> list[int]:
+    """Detect hard scene/shot cuts in [B, H, W, 3] video frames (returns sorted list of cut-start frame indices)."""
+    B = int(images.shape[0])
+    if B < 6:
+        return []
+    small = F.interpolate(
+        images[..., :3].float().movedim(-1, 1),
+        size=(36, 64),
+        mode="area",
+    )
+    diffs = (small[1:] - small[:-1]).abs().mean(dim=(1, 2, 3)).cpu().numpy()
+
+    flat = (small.clamp(0, 1) * 15.999).long().view(B, 3, -1).cpu().numpy()
+    hists = np.zeros((B, 48), dtype=np.float32)
+    for c in range(3):
+        for i in range(B):
+            hists[i, c * 16 : (c + 1) * 16] = np.bincount(flat[i, c], minlength=16)
+    hists /= float(36 * 64)
+    hdiffs = np.abs(hists[1:] - hists[:-1]).sum(axis=1)
+
+    cuts: list[int] = []
+    for i in range(len(diffs)):
+        lo = max(0, i - 6)
+        hi = min(len(diffs), i + 7)
+        nbr = np.concatenate([diffs[lo:i], diffs[i + 1 : hi]])
+        med = float(np.median(nbr)) if len(nbr) > 0 else 0.0
+        d = float(diffs[i])
+        hd = float(hdiffs[i])
+        is_cut = (
+            (d > 0.22 and hd > 0.45)
+            or (d > 0.13 and hd > 0.65 and d > med * 3.0)
+            or (d > 0.16 and hd > 0.40 and d > med * 3.5)
+        )
+        if is_cut:
+            frame_idx = i + 1
+            if not cuts or (frame_idx - cuts[-1]) >= min_gap:
+                cuts.append(frame_idx)
+    return cuts
+
+
+def _cuts_to_segments(total_frames: int, cuts: list[int] | None, min_len: int = 1) -> list[tuple[int, int]]:
+    """Convert sorted cut indices into contiguous [start, end) segments."""
+    B = int(total_frames)
+    if B <= 0:
+        return []
+    valid_cuts = sorted({int(c) for c in (cuts or []) if 0 < int(c) < B})
+    pts = [0] + valid_cuts + [B]
+    segs = [(pts[k], pts[k + 1]) for k in range(len(pts) - 1) if pts[k + 1] > pts[k]]
+    if min_len <= 1 or len(segs) <= 1:
+        return segs
+    merged: list[tuple[int, int]] = []
+    for a, b in segs:
+        if merged and (b - a) < min_len:
+            pa, _pb = merged[-1]
+            merged[-1] = (pa, b)
+        else:
+            merged.append((a, b))
+    if len(merged) >= 2 and (merged[0][1] - merged[0][0]) < min_len:
+        merged[1] = (merged[0][0], merged[1][1])
+        merged.pop(0)
+    return merged
+
+
 def _build_track_dict(images: torch.Tensor, raw_boxes_per_frame: list, target_type: str,
-                      crop_factor: float, canvas_size_opt: str, smooth_w: int, size_smooth_w: int):
+                      crop_factor: float, canvas_size_opt: str, smooth_w: int, size_smooth_w: int,
+                      scene_cuts: list[int] | None = None):
     B, H, W, _ = images.shape
-    cx = np.zeros(B)
-    cy = np.zeros(B)
-    sz = np.zeros(B)
+    raw_cx_in = np.zeros(B)
+    raw_cy_in = np.zeros(B)
+    raw_sz_in = np.zeros(B)
     bw_arr = np.zeros(B)
     bh_arr = np.zeros(B)
     valid = np.zeros(B, dtype=bool)
@@ -1343,9 +1409,9 @@ def _build_track_dict(images: torch.Tensor, raw_boxes_per_frame: list, target_ty
     for i, b in enumerate(raw_boxes_per_frame):
         if b is None:
             continue
-        cx[i] = (b[0] + b[2]) * 0.5
-        cy[i] = (b[1] + b[3]) * 0.5
-        sz[i] = _box_size(b, target_type)
+        raw_cx_in[i] = (b[0] + b[2]) * 0.5
+        raw_cy_in[i] = (b[1] + b[3]) * 0.5
+        raw_sz_in[i] = _box_size(b, target_type)
         bw_arr[i] = max(b[2] - b[0], 1.0)
         bh_arr[i] = max(b[3] - b[1], 1.0)
         valid[i] = True
@@ -1353,39 +1419,53 @@ def _build_track_dict(images: torch.Tensor, raw_boxes_per_frame: list, target_ty
     if int(valid.sum()) < 2:
         return None
 
-    raw_cx = _interp_gaps(cx, valid)
-    raw_cy = _interp_gaps(cy, valid)
-    raw_bw = _interp_gaps(bw_arr, valid)
-    raw_bh = _interp_gaps(bh_arr, valid)
+    # Combine explicit scene cuts with abrupt box-jump cuts so smoothing never bleeds across shot cuts
+    cut_set = {int(c) for c in (scene_cuts or []) if 0 < int(c) < B}
+    if target_type != "hand":
+        prev_v = -1
+        for i in range(B):
+            if not valid[i]:
+                continue
+            if prev_v >= 0 and (i - prev_v) <= 4:
+                dist = ((raw_cx_in[i] - raw_cx_in[prev_v]) ** 2 + (raw_cy_in[i] - raw_cy_in[prev_v]) ** 2) ** 0.5
+                sz_min = max(min(raw_sz_in[i], raw_sz_in[prev_v]), 8.0)
+                sz_ratio = max(raw_sz_in[i], raw_sz_in[prev_v]) / sz_min
+                if dist > sz_min * 1.35 or sz_ratio > 1.70:
+                    cut_set.add(i)
+            prev_v = i
+    eff_cuts = sorted(cut_set)
+    shot_segs = _cuts_to_segments(B, eff_cuts, min_len=1)
 
-    raw_sz = _interp_gaps(sz, valid)
+    # Global fallback interpolation for empty segments (kept masked out via weights=0.0)
+    cx = _interp_gaps(raw_cx_in, valid)
+    cy = _interp_gaps(raw_cy_in, valid)
+    sz = _interp_gaps(raw_sz_in, valid)
+    tight_cx = cx.copy()
+    tight_cy = cy.copy()
+    tight_bw = _interp_gaps(bw_arr, valid)
+    tight_bh = _interp_gaps(bh_arr, valid)
+
     if target_type == "hand":
-        tight_cx, tight_cy = raw_cx, raw_cy
-        tight_bw, tight_bh = raw_bw, raw_bh
-        # Segment hand trajectory across long gaps (> 8 frames, e.g., shot cuts or hidden stretches)
-        # so smoothing never drags the crop off the hand near cut boundaries
-        det_idx_s = np.nonzero(valid)[0]
-        segs = []
-        if len(det_idx_s) > 0:
-            seg_a = 0
-            for k in range(len(det_idx_s) - 1):
-                if (det_idx_s[k + 1] - det_idx_s[k]) > 8:
-                    mid = int((det_idx_s[k] + det_idx_s[k + 1]) // 2)
-                    segs.append((seg_a, mid))
-                    seg_a = mid
-            segs.append((seg_a, B))
-        else:
-            segs = [(0, B)]
+        # Segment hand trajectory across BOTH scene cuts and long detection gaps (> 8 frames)
+        hand_segs: list[tuple[int, int]] = []
+        for sa, sb in shot_segs:
+            det_local = np.nonzero(valid[sa:sb])[0] + sa
+            if len(det_local) <= 1:
+                hand_segs.append((sa, sb))
+                continue
+            sub_a = sa
+            for k in range(len(det_local) - 1):
+                if (det_local[k + 1] - det_local[k]) > 8:
+                    mid = int((det_local[k] + det_local[k + 1]) // 2)
+                    hand_segs.append((sub_a, mid))
+                    sub_a = mid
+            hand_segs.append((sub_a, sb))
 
-        cx = raw_cx.copy()
-        cy = raw_cy.copy()
-        sz = raw_sz.copy()
-        for a, b in segs:
+        for a, b in hand_segs:
             if valid[a:b].any():
-                # Interpolate & smooth strictly within this segment (no cross-cut bleed)
-                seg_cx = _interp_gaps(cx[a:b], valid[a:b])
-                seg_cy = _interp_gaps(cy[a:b], valid[a:b])
-                seg_sz = _interp_gaps(sz[a:b], valid[a:b])
+                seg_cx = _interp_gaps(raw_cx_in[a:b], valid[a:b])
+                seg_cy = _interp_gaps(raw_cy_in[a:b], valid[a:b])
+                seg_sz = _interp_gaps(raw_sz_in[a:b], valid[a:b])
                 tight_cx[a:b] = seg_cx
                 tight_cy[a:b] = seg_cy
                 tight_bw[a:b] = _interp_gaps(bw_arr[a:b], valid[a:b])
@@ -1394,13 +1474,21 @@ def _build_track_dict(images: torch.Tensor, raw_boxes_per_frame: list, target_ty
                 cy[a:b] = _smooth(seg_cy, smooth_w, "savgol")
                 sz[a:b] = _smooth(seg_sz, size_smooth_w, "savgol")
     else:
-        tight_cx = _smooth(raw_cx, 3)
-        tight_cy = _smooth(raw_cy, 3)
-        tight_bw = _smooth(raw_bw, 5)
-        tight_bh = _smooth(raw_bh, 5)
-        cx = _smooth(raw_cx, smooth_w, "savgol")
-        cy = _smooth(raw_cy, smooth_w, "savgol")
-        sz = _smooth(raw_sz, size_smooth_w, "savgol")
+        # Face trajectory: interpolate & smooth strictly inside each shot segment (never across scene cuts!)
+        for a, b in shot_segs:
+            if valid[a:b].any():
+                seg_cx = _interp_gaps(raw_cx_in[a:b], valid[a:b])
+                seg_cy = _interp_gaps(raw_cy_in[a:b], valid[a:b])
+                seg_sz = _interp_gaps(raw_sz_in[a:b], valid[a:b])
+                seg_bw = _interp_gaps(bw_arr[a:b], valid[a:b])
+                seg_bh = _interp_gaps(bh_arr[a:b], valid[a:b])
+                tight_cx[a:b] = _smooth(seg_cx, 3)
+                tight_cy[a:b] = _smooth(seg_cy, 3)
+                tight_bw[a:b] = _smooth(seg_bw, 5)
+                tight_bh[a:b] = _smooth(seg_bh, 5)
+                cx[a:b] = _smooth(seg_cx, smooth_w, "savgol")
+                cy[a:b] = _smooth(seg_cy, smooth_w, "savgol")
+                sz[a:b] = _smooth(seg_sz, size_smooth_w, "savgol")
 
     if canvas_size_opt == "512":
         cw = ch = 512
@@ -1430,41 +1518,49 @@ def _build_track_dict(images: torch.Tensor, raw_boxes_per_frame: list, target_ty
         target_rects.append((tcx_can - tbw_can * 0.5, tcy_can - tbh_can * 0.5, tbw_can, tbh_can))
 
     if target_type == "hand":
-        # Remove only truly isolated 1-frame false positives (no other detection within ±4 frames)
-        clean_valid = valid.copy()
-        for i in range(B):
-            if clean_valid[i]:
-                lo = max(0, i - 4)
-                hi = min(B, i + 5)
-                if int(valid[lo:hi].sum()) <= 1:
-                    clean_valid[i] = False
+        bridged = np.zeros(B, dtype=bool)
+        weights = np.zeros(B, dtype=np.float64)
+        for sa, sb in shot_segs:
+            seg_v = valid[sa:sb].copy()
+            seg_len = sb - sa
+            if not seg_v.any():
+                continue
+            # Remove isolated 1-frame false positives within this shot
+            clean_v = seg_v.copy()
+            for j in range(seg_len):
+                if clean_v[j]:
+                    lo = max(0, j - 4)
+                    hi = min(seg_len, j + 5)
+                    if int(seg_v[lo:hi].sum()) <= 1:
+                        clean_v[j] = False
+            # Bridge short motion-blur dropouts strictly inside this shot (never across cuts)
+            seg_b = clean_v.copy()
+            det_idx = np.nonzero(clean_v)[0]
+            if len(det_idx) >= 2:
+                for a, b in zip(det_idx[:-1], det_idx[1:]):
+                    if 1 < (b - a) <= 6:
+                        seg_b[a : b + 1] = True
+            if len(det_idx) > 0:
+                if 0 < det_idx[0] <= 3:
+                    seg_b[: det_idx[0]] = True
+                if 0 < (seg_len - 1 - det_idx[-1]) <= 3:
+                    seg_b[det_idx[-1] + 1 :] = True
 
-        # Bridge short motion-blur dropouts (<= 5 frames between detections) so fast-moving hands
-        # don't flicker or drop out of stitching, while long occlusions (> 5f) stay strictly 0.0
-        bridged = clean_valid.copy()
-        det_idx = np.nonzero(clean_valid)[0]
-        if len(det_idx) >= 2:
-            for a, b in zip(det_idx[:-1], det_idx[1:]):
-                if 1 < (b - a) <= 6:
-                    bridged[a : b + 1] = True
-        # Bridge tiny leading/trailing edge dropout (<= 3 frames) so frame 0 isn't left unstitched
-        if len(det_idx) > 0:
-            if 0 < det_idx[0] <= 3:
-                bridged[: det_idx[0]] = True
-            if 0 < (B - 1 - det_idx[-1]) <= 3:
-                bridged[det_idx[-1] + 1 :] = True
-
+            bridged[sa:sb] = seg_b
+            seg_w = np.where(seg_b, 1.0, 0.0).astype(np.float64)
+            for j in range(seg_len):
+                if seg_b[j]:
+                    prev_ok = j > 0 and seg_b[j - 1]
+                    next_ok = j + 1 < seg_len and seg_b[j + 1]
+                    if (j > 0 and not prev_ok) or (j + 1 < seg_len and not next_ok):
+                        seg_w[j] = 0.75
+            weights[sa:sb] = seg_w
         valid = bridged
-        weights = np.where(bridged, 1.0, 0.0).astype(np.float64)
-        # Soft 1-frame ramp at the boundary of a long hidden stretch (keeps undetected strictly 0.0)
-        for i in range(B):
-            if bridged[i]:
-                prev_ok = i > 0 and bridged[i - 1]
-                next_ok = i + 1 < B and bridged[i + 1]
-                if (i > 0 and not prev_ok) or (i + 1 < B and not next_ok):
-                    weights[i] = 0.75
     else:
-        weights = np.clip(_smooth(valid.astype(np.float64), max(5, smooth_w // 2)), 0.0, 1.0)
+        weights = np.zeros(B, dtype=np.float64)
+        for sa, sb in shot_segs:
+            if valid[sa:sb].any():
+                weights[sa:sb] = np.clip(_smooth(valid[sa:sb].astype(np.float64), max(5, smooth_w // 2)), 0.0, 1.0)
 
     return {
         "target_type": target_type,
@@ -1477,6 +1573,7 @@ def _build_track_dict(images: torch.Tensor, raw_boxes_per_frame: list, target_ty
         "detected_count": int(valid.sum()),
         "target_rect": target_rects,
         "crop_factor": float(crop_factor),
+        "scene_cuts": eff_cuts,
     }
 
 
@@ -1514,6 +1611,73 @@ def _align_h3_frames(frames: torch.Tensor) -> tuple[torch.Tensor, int]:
         return frames, orig_n
     pad = frames[-1:].repeat(target_n - orig_n, 1, 1, 1)
     return torch.cat([frames, pad], dim=0).contiguous(), orig_n
+
+
+def _clamp_h3_refine_shift(model, max_shift: float = _REFINE_MAX_SHIFT):
+    """Automatically clamp high video sigma shift (e.g. 12.0 used for full generation)
+    down to a refiner-safe value on a cloned model so low-denoise / 4-step crop refinement
+    does not suffer from excessive initial noise or large final sigma jumps.
+    Does not mutate the upstream workflow model.
+    """
+    ms = None
+    try:
+        if hasattr(model, "get_model_object"):
+            ms = model.get_model_object("model_sampling")
+    except Exception:
+        ms = None
+    if ms is None:
+        ms = getattr(getattr(model, "model", None), "model_sampling", None)
+
+    cur_shift = getattr(ms, "shift", None)
+    if cur_shift is None:
+        return model, None, None
+    try:
+        cur_shift_f = float(cur_shift)
+    except Exception:
+        return model, None, None
+
+    if cur_shift_f <= float(max_shift) + 1e-6:
+        return model, cur_shift_f, cur_shift_f
+
+    cur_audio_shift = getattr(ms, "audio_shift", 3.0)
+    try:
+        cur_audio_shift_f = float(cur_audio_shift) if cur_audio_shift is not None else 3.0
+    except Exception:
+        cur_audio_shift_f = 3.0
+
+    # Prefer ComfyUI's native MiniMaxH3SigmaShift node when available
+    if "MiniMaxH3SigmaShift" in comfy_nodes.NODE_CLASS_MAPPINGS:
+        try:
+            shifted = _call_comfy_node(
+                "MiniMaxH3SigmaShift",
+                model=model,
+                shift_video=float(max_shift),
+                shift_audio=cur_audio_shift_f,
+            )[0]
+            return shifted, float(max_shift), cur_shift_f
+        except Exception as exc:
+            print(f"[H3-Refiner] MiniMaxH3SigmaShift fallback ({exc}); patching model_sampling directly.")
+
+    # Direct safe fallback: clone model and patch a deep-copied model_sampling
+    try:
+        m = model.clone()
+        ms_copy = copy.deepcopy(ms)
+        if hasattr(ms_copy, "set_parameters"):
+            try:
+                sig = inspect.signature(ms_copy.set_parameters)
+                kw = {"shift": float(max_shift)}
+                if "audio_shift" in sig.parameters:
+                    kw["audio_shift"] = cur_audio_shift_f
+                ms_copy.set_parameters(**kw)
+            except Exception:
+                ms_copy.shift = float(max_shift)
+        else:
+            ms_copy.shift = float(max_shift)
+        m.add_object_patch("model_sampling", ms_copy)
+        return m, float(max_shift), cur_shift_f
+    except Exception as exc:
+        print(f"[H3-Refiner] Auto shift clamp skipped: {exc}")
+        return model, cur_shift_f, cur_shift_f
 
 
 def _patch_h3_model_for_mask(model):
@@ -1597,6 +1761,95 @@ def _encode_prompt(clip, text: str):
 
 
 def _run_h3_crop_refine(
+    model,
+    clip,
+    vae_video,
+    vae_audio,
+    track: dict,
+    prompt_text: str,
+    denoise: float,
+    steps: int,
+    sampler_name: str,
+    scheduler: str,
+    seed: int,
+    ref_image=None,
+    spatial_masks=None,
+    progress_cb=None,
+) -> torch.Tensor:
+    """Run MiniMax-H3 crop refinement, automatically splitting across detected scene cuts
+    so 3D VAE / DiT temporal compression never blends or ghosts across hard shot boundaries.
+    """
+    B = int(track["crops"].shape[0])
+    segs = _cuts_to_segments(B, track.get("scene_cuts"), min_len=5)
+    if len(segs) <= 1:
+        return _run_h3_crop_refine_single(
+            model=model,
+            clip=clip,
+            vae_video=vae_video,
+            vae_audio=vae_audio,
+            track=track,
+            prompt_text=prompt_text,
+            denoise=denoise,
+            steps=steps,
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            seed=seed,
+            ref_image=ref_image,
+            spatial_masks=spatial_masks,
+            progress_cb=progress_cb,
+        )
+
+    out_chunks = []
+    n_segs = len(segs)
+    det_all = track.get("detected") or [True] * B
+    for si, (sa, sb) in enumerate(segs):
+        sub_det = list(det_all[sa:sb])
+        sub_crops = track["crops"][sa:sb]
+        if not any(sub_det):
+            # Target not present in this shot -> skip H3 pass and preserve original crops
+            out_chunks.append(sub_crops[..., :3].contiguous().cpu())
+            continue
+
+        sub_track = {
+            "target_type": track["target_type"],
+            "crops": sub_crops,
+            "boxes": list(track["boxes"][sa:sb]),
+            "canvas": track["canvas"],
+            "src_size": track["src_size"],
+            "weights": list(track["weights"][sa:sb]) if "weights" in track else [1.0] * (sb - sa),
+            "detected": sub_det,
+            "detected_count": int(sum(1 for x in sub_det if x)),
+            "target_rect": list(track["target_rect"][sa:sb]) if "target_rect" in track else [],
+            "crop_factor": track["crop_factor"],
+        }
+        sub_sp = spatial_masks[sa:sb] if (spatial_masks is not None and int(spatial_masks.shape[0]) >= sb) else None
+
+        def _sub_cb(lbl, frac, _si=si, _ns=n_segs):
+            if progress_cb:
+                progress_cb(f"Shot {_si + 1}/{_ns} {lbl}", (_si + float(frac)) / float(_ns))
+
+        chunk_out = _run_h3_crop_refine_single(
+            model=model,
+            clip=clip,
+            vae_video=vae_video,
+            vae_audio=vae_audio,
+            track=sub_track,
+            prompt_text=prompt_text,
+            denoise=denoise,
+            steps=steps,
+            sampler_name=sampler_name,
+            scheduler=scheduler,
+            seed=int(seed) + si * 17,
+            ref_image=ref_image,
+            spatial_masks=sub_sp,
+            progress_cb=_sub_cb,
+        )
+        out_chunks.append(chunk_out)
+
+    return torch.cat(out_chunks, dim=0).contiguous()
+
+
+def _run_h3_crop_refine_single(
     model,
     clip,
     vae_video,
@@ -1718,68 +1971,90 @@ def _run_h3_crop_refine(
     av_latent = dict(av_latent)
     av_latent["samples"] = comfy.nested_tensor.NestedTensor(tuple(members))
 
-    # Per-frame denoise mask scaled by target size (with undetected hand frames zeroed
-    # and soft spatial background anchoring for hands so shadows/horizon stay locked)
-    work_model = _patch_h3_model_for_mask(model)
+    # Auto-clamp high shift_video (e.g. 12 -> 5.0) on cloned refine model to prevent
+    # grainy residual noise in low-denoise / 4-step refinement while leaving upstream model intact.
+    eff_model = model
+    if float(denoise) < 0.85:
+        eff_model, applied_sh, orig_sh = _clamp_h3_refine_shift(model, _REFINE_MAX_SHIFT)
+        if orig_sh is not None and applied_sh is not None and orig_sh > applied_sh + 1e-3:
+            print(f"[H3-Refiner] Auto-clamped video shift for {track['target_type']} refine: {orig_sh:.1f} -> {applied_sh:.1f}")
+
+    # Per-frame denoise scaling by target size
+    work_model = _patch_h3_model_for_mask(eff_model)
     is_hand = track["target_type"] == "hand"
     px_small = 25.0 if is_hand else 30.0
-    px_large = 150.0 if is_hand else 120.0
-    min_mult = 0.60 if is_hand else 0.40
+    px_large = 150.0 if is_hand else 140.0
+    min_mult = 0.60 if is_hand else 0.70
     cf = max(float(track["crop_factor"]), 1e-6)
     sizes = np.array([b[3] / cf for b in track["boxes"]], dtype=np.float64)
     t = np.clip((sizes - px_small) / max(px_large - px_small, 1e-6), 0.0, 1.0)
-    mult = np.clip(_smooth(1.0 + (min_mult - 1.0) * t, 9), 0.55 if is_hand else 0.25, 1.0)
+    mult = np.clip(_smooth(1.0 + (min_mult - 1.0) * t, 9), 0.55 if is_hand else 0.65, 1.0)
 
-    det_flags = track.get("detected")
-    if is_hand and det_flags and len(det_flags) == len(mult):
-        det_arr = np.asarray(det_flags, dtype=bool)
-        if det_arr.any() and (~det_arr).any():
-            mult[~det_arr] = 0.0
-
-    if len(mult) < total_f:
-        mult = np.concatenate([mult, np.repeat(mult[-1:], total_f - len(mult))])
-    elif len(mult) > total_f:
-        mult = mult[:total_f]
-
-    s = torch.from_numpy(mult).float().view(1, 1, -1)
-    s = F.interpolate(s, size=int(tgt_t), mode="linear", align_corners=True)
-    s = s.view(1, 1, int(tgt_t), 1, 1).to(video_tmpl.device, torch.float32)
-
+    eff_denoise = float(denoise)
     tgt_h, tgt_w = int(video_tmpl.shape[-2]), int(video_tmpl.shape[-1])
-    if is_hand and spatial_masks is not None and int(spatial_masks.shape[0]) > 0:
-        # Build soft spatial mask: 1.0 around the hand, 0.25 in surrounding background
-        # so H3 keeps sand shadows, ocean horizon, and clothing anchored in place
-        sm = spatial_masks.float()
-        if sm.shape[0] < total_f:
-            sm = torch.cat([sm, sm[-1:].repeat(total_f - sm.shape[0], 1, 1)], dim=0)
-        elif sm.shape[0] > total_f:
-            sm = sm[:total_f]
-        # Downsample to latent grid FIRST (avoids huge 49x49 CPU max_pool2d bottleneck!),
-        # then dilate on the compact latent grid (k=5 ~= 32px in 768px space) and soften.
-        sm_lat = F.interpolate(
-            sm.unsqueeze(0).unsqueeze(0),  # [1, 1, T, ch, cw]
-            size=(int(tgt_t), tgt_h, tgt_w),
-            mode="trilinear",
-            align_corners=False,
+
+    if not is_hand:
+        # Face Pass: absorb size-based scaling into eff_denoise and keep video noise_mask = 1.0.
+        # Avoids fractional KSamplerX0Inpaint re-noising (0.40..0.80) fighting res_multistep,
+        # which caused grainy noise on close-up and dark-scene faces.
+        face_scale = float(np.clip(np.percentile(mult, 65), 0.70, 1.0))
+        eff_denoise = max(0.01, min(1.0, float(denoise) * face_scale))
+        vmask = torch.ones(
+            (video_tmpl.shape[0], video_tmpl.shape[1], tgt_t, tgt_h, tgt_w),
+            device=video_tmpl.device,
+            dtype=video_tmpl.dtype,
         )
-        sm_lat_2d = sm_lat.squeeze(0).permute(1, 0, 2, 3).to(video_tmpl.device, torch.float32)  # [tgt_t, 1, tgt_h, tgt_w]
-        sm_lat_2d = F.max_pool2d(sm_lat_2d, 5, stride=1, padding=2)
-        sm_lat_2d = _gaussian_blur_mask(sm_lat_2d, 2).clamp(0, 1)
-        sm_lat = sm_lat_2d.permute(1, 0, 2, 3).unsqueeze(0)
-        spatial_weight = 0.25 + 0.75 * sm_lat
-        vmask = (s * spatial_weight).expand(video_tmpl.shape[0], video_tmpl.shape[1], tgt_t, tgt_h, tgt_w).contiguous()
     else:
-        vmask = s.expand(video_tmpl.shape[0], video_tmpl.shape[1], tgt_t, tgt_h, tgt_w).contiguous()
-    audio_zero = torch.zeros_like(members[1]) if len(members) > 1 else None
+        det_flags = track.get("detected")
+        if det_flags and len(det_flags) == len(mult):
+            det_arr = np.asarray(det_flags, dtype=bool)
+            if det_arr.any() and (~det_arr).any():
+                mult[~det_arr] = 0.0
+
+        if len(mult) < total_f:
+            mult = np.concatenate([mult, np.repeat(mult[-1:], total_f - len(mult))])
+        elif len(mult) > total_f:
+            mult = mult[:total_f]
+
+        s = torch.from_numpy(mult).float().view(1, 1, -1)
+        s = F.interpolate(s, size=int(tgt_t), mode="linear", align_corners=True)
+        s = s.view(1, 1, int(tgt_t), 1, 1).to(video_tmpl.device, torch.float32)
+
+        if spatial_masks is not None and int(spatial_masks.shape[0]) > 0:
+            # Build soft spatial mask: 1.0 around the hand, 0.25 in surrounding background
+            # so H3 keeps sand shadows, ocean horizon, and clothing anchored in place
+            sm = spatial_masks.float()
+            if sm.shape[0] < total_f:
+                sm = torch.cat([sm, sm[-1:].repeat(total_f - sm.shape[0], 1, 1)], dim=0)
+            elif sm.shape[0] > total_f:
+                sm = sm[:total_f]
+            # Downsample to latent grid FIRST (avoids huge 49x49 CPU max_pool2d bottleneck!),
+            # then dilate on the compact latent grid (k=5 ~= 32px in 768px space) and soften.
+            sm_lat = F.interpolate(
+                sm.unsqueeze(0).unsqueeze(0),  # [1, 1, T, ch, cw]
+                size=(int(tgt_t), tgt_h, tgt_w),
+                mode="trilinear",
+                align_corners=False,
+            )
+            sm_lat_2d = sm_lat.squeeze(0).permute(1, 0, 2, 3).to(video_tmpl.device, torch.float32)  # [tgt_t, 1, tgt_h, tgt_w]
+            sm_lat_2d = F.max_pool2d(sm_lat_2d, 5, stride=1, padding=2)
+            sm_lat_2d = _gaussian_blur_mask(sm_lat_2d, 2).clamp(0, 1)
+            sm_lat = sm_lat_2d.permute(1, 0, 2, 3).unsqueeze(0)
+            spatial_weight = 0.25 + 0.75 * sm_lat
+            vmask = (s * spatial_weight).expand(video_tmpl.shape[0], video_tmpl.shape[1], tgt_t, tgt_h, tgt_w).contiguous()
+        else:
+            vmask = s.expand(video_tmpl.shape[0], video_tmpl.shape[1], tgt_t, tgt_h, tgt_w).contiguous()
+
+    audio_zero = torch.zeros_like(members[1], device=video_tmpl.device) if len(members) > 1 else None
     av_latent["noise_mask"] = comfy.nested_tensor.NestedTensor(
-        (vmask.to(video_tmpl.dtype),) + ((audio_zero,) if audio_zero is not None else ())
+        (vmask.to(video_tmpl.device, video_tmpl.dtype),) + ((audio_zero,) if audio_zero is not None else ())
     )
 
     if progress_cb:
         progress_cb("Sampling...", 0.30)
 
     sigmas = _call_comfy_node(
-        "BasicScheduler", model=work_model, scheduler=scheduler, steps=int(steps), denoise=float(denoise)
+        "BasicScheduler", model=work_model, scheduler=scheduler, steps=int(steps), denoise=float(eff_denoise)
     )[0]
     sampler = _call_comfy_node("KSamplerSelect", sampler_name=sampler_name)[0]
     noise = _call_comfy_node("RandomNoise", noise_seed=int(seed))[0]
@@ -1978,15 +2253,26 @@ def _compute_sam_masks(
                 inner_ell = (((xx_g - rcx) / radx) ** 2 + ((yy_g - rcy) / rady) ** 2 <= 1.0).float()
                 masks[i] = torch.maximum(masks[i], inner_ell)
 
-    # Temporal smoothing for face only (hands stay 1-frame crisp to avoid trailing ghost masks)
+    # Temporal smoothing for face only, strictly within each shot segment (never across scene cuts)
     eff_ts = 1 if track.get("target_type") == "hand" else int(temporal_smooth)
     if eff_ts > 1 and B > 2:
-        w = min(eff_ts | 1, B if B % 2 else B - 1)
-        if w >= 3:
-            pad = w // 2
-            t = F.pad(masks.permute(1, 2, 0).reshape(-1, 1, B).contiguous(), (pad, pad), mode="replicate")
-            kern = torch.ones(1, 1, w, dtype=t.dtype, device=t.device) / w
-            masks = F.conv1d(t, kern).reshape(ch, cw, B).permute(2, 0, 1).contiguous()
+        segs = _cuts_to_segments(B, track.get("scene_cuts"), min_len=1)
+        out_m = masks.clone()
+        for sa, sb in segs:
+            seg_b = sb - sa
+            if seg_b <= 2:
+                continue
+            w = min(eff_ts | 1, seg_b if seg_b % 2 else seg_b - 1)
+            if w >= 3:
+                pad = w // 2
+                seg_t = F.pad(
+                    masks[sa:sb].permute(1, 2, 0).reshape(-1, 1, seg_b).contiguous(),
+                    (pad, pad),
+                    mode="replicate",
+                )
+                kern = torch.ones(1, 1, w, dtype=seg_t.dtype, device=seg_t.device) / w
+                out_m[sa:sb] = F.conv1d(seg_t, kern).reshape(ch, cw, seg_b).permute(2, 0, 1).contiguous()
+        masks = out_m
     return masks
 
 
@@ -2333,9 +2619,11 @@ class ComfyUIH3Refiner:
         do_face = target_mode in ("face_and_hands", "face_only")
         do_hands = target_mode in ("face_and_hands", "hands_only")
 
+        scene_cuts = _detect_scene_cuts(work_range)
         sam_desc = sam_model_name if sam_model_name != "none" else "off"
+        cuts_desc = f"  cuts={scene_cuts}" if scene_cuts else ""
         report_lines = [
-            f"mode={target_mode}  range=[{s_idx}:{e_idx}) ({e_idx - s_idx}/{total_B}f @ {fps:.2f}fps)  sam={sam_desc}",
+            f"mode={target_mode}  range=[{s_idx}:{e_idx}) ({e_idx - s_idx}/{total_B}f @ {fps:.2f}fps)  sam={sam_desc}{cuts_desc}",
         ]
         compare_pairs = []
 
@@ -2371,7 +2659,8 @@ class ComfyUIH3Refiner:
         if do_face:
 
             face_track = _build_track_dict(
-                work_range, face_seq, "face", _FACE_CROP_FACTOR, face_canvas_size, _FACE_SMOOTH, 41
+                work_range, face_seq, "face", _FACE_CROP_FACTOR, face_canvas_size, _FACE_SMOOTH, 41,
+                scene_cuts=scene_cuts,
             )
             if face_track is not None:
                 for i, bx in enumerate(face_track["boxes"]):
@@ -2447,7 +2736,8 @@ class ComfyUIH3Refiner:
                 n_h = len(hand_tracks_raw)
                 for hi, h_seq in enumerate(hand_tracks_raw):
                     h_track = _build_track_dict(
-                        work_range, h_seq, "hand", _HAND_CROP_FACTOR, hand_canvas_size, _HAND_SMOOTH, 11
+                        work_range, h_seq, "hand", _HAND_CROP_FACTOR, hand_canvas_size, _HAND_SMOOTH, 11,
+                        scene_cuts=scene_cuts,
                     )
                     if h_track is None:
                         continue
