@@ -164,6 +164,8 @@ function injectStyles() {
     white-space: nowrap;
 }
 .h3r-btn:hover { background: #2f374a; border-color: #60a5fa; }
+.h3r-btn.h3r-play-btn { background: #4cc9f0; border-color: #4cc9f0; color: #0b0e14; font-weight: 700; }
+.h3r-btn.h3r-play-btn:hover { background: #72d6f5; border-color: #72d6f5; color: #0b0e14; }
 .h3r-btn.active { background: #2563eb; border-color: #60a5fa; color: #fff; font-weight: 600; }
 .h3r-io-btn {
     display: inline-flex;
@@ -387,6 +389,283 @@ const _ioRegistry = new Map();
 let _sharedIoObserver = null;
 let _sharedIoTimer = null;
 let _copyGuardInstalled = false;
+let _execRecoveryInstalled = false;
+const _execRecovery = {
+    pendingFinish: false,
+    activePromptId: "",
+    receivedExecutedNodes: new Set(),
+    recoveredPromptIds: new Set(),
+    timerId: null,
+    checking: false,
+    dispatching: false,
+    retries: 0,
+};
+
+function _cancelExecRecoveryTimer() {
+    if (_execRecovery.timerId !== null) {
+        clearTimeout(_execRecovery.timerId);
+        _execRecovery.timerId = null;
+    }
+}
+
+function _getPiniaExecutionStore() {
+    if (typeof document === "undefined") return null;
+    try {
+        let root = document.querySelector("#vue-app");
+        if (!root?.__vue_app__) {
+            root = [...document.querySelectorAll("body > div")].find((el) => el.__vue_app__);
+        }
+        const pinia = root?.__vue_app__?.config?.globalProperties?.$pinia;
+        return pinia?._s?.get?.("execution") || null;
+    } catch {
+        return null;
+    }
+}
+
+function _isPiniaExecutionStuck(ex) {
+    if (!ex) return false;
+    try {
+        if (ex.isIdle === false) return true;
+        if (ex.activeJobId) return true;
+        if (ex.queuedJobs && typeof ex.queuedJobs === "object" && Object.keys(ex.queuedJobs).length > 0) return true;
+    } catch {}
+    return false;
+}
+
+function _collectStalePiniaJobIds(ex) {
+    const ids = new Set();
+    if (!ex) return ids;
+    try {
+        if (ex.activeJobId) ids.add(String(ex.activeJobId));
+        if (ex.queuedJobs && typeof ex.queuedJobs === "object") {
+            for (const k of Object.keys(ex.queuedJobs)) {
+                if (k) ids.add(String(k));
+            }
+        }
+    } catch {}
+    return ids;
+}
+
+function _clearStalePiniaExecutionStore(ex) {
+    if (!ex) return;
+    try {
+        if (ex.queuedJobs && typeof ex.queuedJobs === "object") {
+            for (const k of Object.keys(ex.queuedJobs)) delete ex.queuedJobs[k];
+        }
+        if ("activeJobId" in ex) ex.activeJobId = null;
+        if ("executingNodeId" in ex) ex.executingNodeId = null;
+        if (Array.isArray(ex.executingNodeIds)) ex.executingNodeIds.length = 0;
+        if (Array.isArray(ex.runningJobIds)) ex.runningJobIds.length = 0;
+        if (ex.nodeProgressStates && typeof ex.nodeProgressStates === "object") {
+            for (const k of Object.keys(ex.nodeProgressStates)) delete ex.nodeProgressStates[k];
+        }
+        if (ex.nodeProgressStatesByJob && typeof ex.nodeProgressStatesByJob === "object") {
+            for (const k of Object.keys(ex.nodeProgressStatesByJob)) delete ex.nodeProgressStatesByJob[k];
+        }
+    } catch {}
+}
+
+async function _fetchCompletedHistoryEntry(preferredPid) {
+    try {
+        if (preferredPid) {
+            const r = await api.fetchApi(`/history/${encodeURIComponent(preferredPid)}`);
+            if (r.ok) {
+                const h = await r.json();
+                if (h && typeof h === "object" && h[preferredPid]) {
+                    return { pid: String(preferredPid), entry: h[preferredPid] };
+                }
+            }
+        }
+        const r2 = await api.fetchApi("/history?max_items=1");
+        if (r2.ok) {
+            const h2 = await r2.json();
+            if (h2 && typeof h2 === "object") {
+                const keys = Object.keys(h2);
+                if (keys.length > 0) {
+                    const lastKey = keys[keys.length - 1];
+                    return { pid: String(lastKey), entry: h2[lastKey] };
+                }
+            }
+        }
+    } catch {}
+    return { pid: preferredPid ? String(preferredPid) : "", entry: null };
+}
+
+function _replayMissingExecutedOutputs(pid, historyEntry) {
+    if (!historyEntry || typeof historyEntry !== "object") return 0;
+    const outputs = historyEntry.outputs;
+    if (!outputs || typeof outputs !== "object") return 0;
+    let replayed = 0;
+    for (const [nodeId, nodeOutput] of Object.entries(outputs)) {
+        const nid = String(nodeId);
+        if (_execRecovery.receivedExecutedNodes.has(nid)) continue;
+        if (!nodeOutput || typeof nodeOutput !== "object") continue;
+        _execRecovery.receivedExecutedNodes.add(nid);
+        replayed++;
+        try {
+            api?.dispatchEvent?.(new CustomEvent("executed", {
+                detail: { node: nid, display_node: nid, output: nodeOutput, prompt_id: pid },
+            }));
+        } catch {}
+    }
+    return replayed;
+}
+
+async function _verifyAndClearGhostExecution() {
+    if (_execRecovery.checking || _ioRegistry.size === 0) return;
+    const exBefore = _getPiniaExecutionStore();
+    const piniaStuck = _isPiniaExecutionStuck(exBefore);
+    if (!_execRecovery.pendingFinish && !piniaStuck) return;
+
+    _execRecovery.checking = true;
+    let shouldRetry = false;
+    try {
+        const resp = await api.fetchApi("/queue");
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const running = Array.isArray(data?.queue_running) ? data.queue_running : [];
+        const pending = Array.isArray(data?.queue_pending) ? data.queue_pending : [];
+        if (running.length === 0 && pending.length === 0) {
+            const exNow = _getPiniaExecutionStore();
+            const staleIds = _collectStalePiniaJobIds(exNow);
+            const prefPid = _execRecovery.activePromptId || [...staleIds][0] || "";
+            const { pid: resolvedPid, entry } = await _fetchCompletedHistoryEntry(prefPid);
+            const pid = resolvedPid || prefPid || "";
+
+            if (_execRecovery.pendingFinish && prefPid && !entry && _execRecovery.retries < 4) {
+                _execRecovery.retries++;
+                shouldRetry = true;
+                return;
+            }
+
+            _execRecovery.pendingFinish = false;
+            _execRecovery.activePromptId = "";
+            _execRecovery.retries = 0;
+
+            const alreadyRecovered = pid && _execRecovery.recoveredPromptIds.has(pid);
+            if (pid) {
+                _execRecovery.recoveredPromptIds.add(pid);
+                if (_execRecovery.recoveredPromptIds.size > 20) {
+                    const firstKey = _execRecovery.recoveredPromptIds.values().next().value;
+                    if (firstKey !== undefined) _execRecovery.recoveredPromptIds.delete(firstKey);
+                }
+            }
+
+            const allClearIds = new Set(staleIds);
+            if (pid) allClearIds.add(String(pid));
+            const needClear = Boolean(!alreadyRecovered || _isPiniaExecutionStuck(exNow) || app?.runningNodeId != null);
+            if (!needClear) return;
+
+            _execRecovery.dispatching = true;
+            try {
+                if (!alreadyRecovered && entry) _replayMissingExecutedOutputs(pid, entry);
+                if (typeof app !== "undefined" && "runningNodeId" in app) {
+                    try { app.runningNodeId = null; } catch {}
+                }
+                api?.dispatchEvent?.(new CustomEvent("executing", { detail: null }));
+                for (const jid of allClearIds) {
+                    api?.dispatchEvent?.(new CustomEvent("execution_success", {
+                        detail: { prompt_id: jid, timestamp: Date.now() },
+                    }));
+                }
+                api?.dispatchEvent?.(new CustomEvent("status", {
+                    detail: { exec_info: { queue_remaining: 0 } },
+                }));
+                if (_isPiniaExecutionStuck(exNow)) {
+                    _clearStalePiniaExecutionStore(exNow);
+                }
+                app.canvas?.setDirty?.(true, true);
+                app.graph?.setDirtyCanvas?.(true, true);
+            } finally {
+                _execRecovery.dispatching = false;
+            }
+        } else if ((_execRecovery.pendingFinish || piniaStuck) && _execRecovery.retries < 40) {
+            _execRecovery.retries++;
+            shouldRetry = true;
+        }
+    } catch {} finally {
+        _execRecovery.checking = false;
+        if (shouldRetry) _scheduleGhostExecutionCheck(1500, false);
+    }
+}
+
+function _scheduleGhostExecutionCheck(delayMs = 1200, resetRetries = true) {
+    if (_ioRegistry.size === 0) return;
+    if (resetRetries) _execRecovery.retries = 0;
+    _cancelExecRecoveryTimer();
+    _execRecovery.timerId = setTimeout(() => {
+        _execRecovery.timerId = null;
+        _verifyAndClearGhostExecution();
+    }, delayMs);
+}
+
+function _ensureExecRecoveryGuard() {
+    if (_execRecoveryInstalled || typeof api === "undefined") return;
+    _execRecoveryInstalled = true;
+    api?.addEventListener?.("execution_start", (ev) => {
+        const pid = ev?.detail?.prompt_id;
+        if (pid) _execRecovery.activePromptId = String(pid);
+        _execRecovery.pendingFinish = true;
+        _execRecovery.receivedExecutedNodes.clear();
+        _cancelExecRecoveryTimer();
+    });
+    api?.addEventListener?.("executed", (ev) => {
+        if (_execRecovery.dispatching) return;
+        const d = ev?.detail || {};
+        const nid = d.node ?? d.display_node;
+        if (nid !== undefined && nid !== null) _execRecovery.receivedExecutedNodes.add(String(nid));
+        if (d.prompt_id) _execRecovery.activePromptId = String(d.prompt_id);
+    });
+    api?.addEventListener?.("executing", (ev) => {
+        if (_execRecovery.dispatching) return;
+        if (ev?.detail == null) {
+            _scheduleGhostExecutionCheck(900);
+        } else {
+            _execRecovery.pendingFinish = true;
+            _cancelExecRecoveryTimer();
+        }
+    });
+    api?.addEventListener?.("execution_success", (ev) => {
+        if (_execRecovery.dispatching) return;
+        const pid = ev?.detail?.prompt_id;
+        if (pid) _execRecovery.activePromptId = String(pid);
+        _scheduleGhostExecutionCheck(800);
+    });
+    const markAborted = () => {
+        if (_execRecovery.dispatching) return;
+        _execRecovery.pendingFinish = false;
+        _execRecovery.activePromptId = "";
+        _cancelExecRecoveryTimer();
+    };
+    api?.addEventListener?.("execution_interrupted", markAborted);
+    api?.addEventListener?.("execution_error", markAborted);
+    api?.addEventListener?.("h3_refiner/progress", (ev) => {
+        const d = ev?.detail || {};
+        const p = Number(d.progress) || 0;
+        if (p < 1.0) {
+            if (!_execRecovery.pendingFinish) _execRecovery.receivedExecutedNodes.clear();
+            _execRecovery.pendingFinish = true;
+            _cancelExecRecoveryTimer();
+        } else {
+            _scheduleGhostExecutionCheck(1200);
+        }
+    });
+    api?.addEventListener?.("status", (ev) => {
+        if (_execRecovery.dispatching) return;
+        const rem = Number(ev?.detail?.exec_info?.queue_remaining ?? -1);
+        if (rem === 0 && _execRecovery.pendingFinish) _scheduleGhostExecutionCheck(600);
+    });
+    api?.addEventListener?.("reconnected", () => {
+        if (_execRecovery.pendingFinish) _scheduleGhostExecutionCheck(500);
+    });
+    if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible" && _execRecovery.pendingFinish) {
+                _scheduleGhostExecutionCheck(400);
+            }
+        });
+    }
+}
 
 function _findNodeCard(node, rootEl) {
     if (!isLiveGraphNode(node)) return null;
@@ -837,6 +1116,7 @@ function installCollapsibleIoSlots(
     registerIfLive();
     _ensureSharedIoObserver();
     _ensureCopyGuard();
+    _ensureExecRecoveryGuard();
 
     const prevOnAdded = node.onAdded;
     node.onAdded = function () {
@@ -1039,14 +1319,53 @@ app.registerExtension({
             trimCtrl.className = "h3r-row";
             trimCtrl.style.justifyContent = "space-between";
 
+            const playCtrlGroup = document.createElement("div");
+            playCtrlGroup.className = "h3r-row";
+            playCtrlGroup.style.gap = "3px";
+
+            const markInBtn = document.createElement("button");
+            markInBtn.type = "button";
+            markInBtn.className = "h3r-btn";
+            markInBtn.textContent = "[IN";
+            markInBtn.title = "Set trim start (IN) to current frame";
+            markInBtn.style.cssText = "padding:3px 5px;color:#7dd3fc;border-color:#2e5a88;font-weight:700;";
+
+            const stepBackBtn = document.createElement("button");
+            stepBackBtn.type = "button";
+            stepBackBtn.className = "h3r-btn";
+            stepBackBtn.textContent = "◀|";
+            stepBackBtn.title = "Previous frame (-1f / Shift+Click: -5f)";
+            stepBackBtn.style.padding = "3px 5px";
+
             const playBtn = document.createElement("button");
             playBtn.type = "button";
-            playBtn.className = "h3r-btn";
-            playBtn.textContent = "▶ Play";
+            playBtn.className = "h3r-btn h3r-play-btn";
+            playBtn.textContent = "▶";
+            playBtn.title = "Play / Pause within trimmed range";
+            playBtn.style.cssText = "min-width:26px;padding:3px 6px;text-align:center;";
+
+            const stepFwdBtn = document.createElement("button");
+            stepFwdBtn.type = "button";
+            stepFwdBtn.className = "h3r-btn";
+            stepFwdBtn.textContent = "|▶";
+            stepFwdBtn.title = "Next frame (+1f / Shift+Click: +5f)";
+            stepFwdBtn.style.padding = "3px 5px";
+
+            const markOutBtn = document.createElement("button");
+            markOutBtn.type = "button";
+            markOutBtn.className = "h3r-btn";
+            markOutBtn.textContent = "OUT]";
+            markOutBtn.title = "Set trim end (OUT) to current frame";
+            markOutBtn.style.cssText = "padding:3px 5px;color:#7dd3fc;border-color:#2e5a88;font-weight:700;";
+
+            for (const el of [markInBtn, stepBackBtn, playBtn, stepFwdBtn, markOutBtn]) {
+                el.addEventListener("pointerdown", (e) => e.stopPropagation());
+                el.addEventListener("mousedown", (e) => e.stopPropagation());
+            }
+            playCtrlGroup.append(markInBtn, stepBackBtn, playBtn, stepFwdBtn, markOutBtn);
 
             const rangeInfoEl = document.createElement("span");
-            rangeInfoEl.style.color = "#cbd5e1";
-            rangeInfoEl.style.fontSize = "10px";
+            rangeInfoEl.style.cssText = "color:#cbd5e1;font-size:10px;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;";
             rangeInfoEl.textContent = "All: 0% - 100%";
 
             const trimRightBtns = document.createElement("div");
@@ -1064,7 +1383,7 @@ app.registerExtension({
             snapBtn.title = "Auto-snap selected range to MiniMax-H3 17k+5 grid";
 
             trimRightBtns.append(allBtn, snapBtn);
-            trimCtrl.append(playBtn, rangeInfoEl, trimRightBtns);
+            trimCtrl.append(playCtrlGroup, rangeInfoEl, trimRightBtns);
 
             const trimBar = document.createElement("div");
             trimBar.className = "h3r-trim-bar";
@@ -1097,9 +1416,11 @@ app.registerExtension({
                 const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
                 const modeTag = state.range_mode === "all" ? "All" : "Trim";
                 if (dur > 0) {
+                    const cur = Math.max(0, Math.min(dur, videoEl.currentTime || 0));
+                    const curF = Math.round(cur * 24);
                     const t0 = s * dur;
                     const t1 = e * dur;
-                    rangeInfoEl.textContent = `${modeTag}: ${fmtSec(t0)} - ${fmtSec(t1)} (${fmtSec(t1 - t0)})`;
+                    rangeInfoEl.textContent = `${fmtSec(cur)} (#${curF}) | ${modeTag}: ${fmtSec(t0)}-${fmtSec(t1)}`;
                 } else {
                     rangeInfoEl.textContent = `${modeTag}: ${(s * 100).toFixed(0)}% - ${(e * 100).toFixed(0)}%`;
                 }
@@ -1160,6 +1481,19 @@ app.registerExtension({
                 }
             };
 
+            const updateRefinerPlayheadReadout = (timeOverride = null) => {
+                const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+                if (dur <= 0) return;
+                const cur = Math.max(0, Math.min(dur, timeOverride !== null ? timeOverride : (videoEl.currentTime || 0)));
+                const frac = cur / dur;
+                const curF = Math.round(cur * 24);
+                playhead.style.left = `${Math.max(0, Math.min(1, frac)) * 100}%`;
+                const modeTag = state.range_mode === "all" ? "All" : "Trim";
+                const t0 = state.trim_start * dur;
+                const t1 = state.trim_end * dur;
+                rangeInfoEl.textContent = `${fmtSec(cur)} (#${curF}) | ${modeTag}: ${fmtSec(t0)}-${fmtSec(t1)}`;
+            };
+
             playBtn.onclick = () => {
                 if (!videoEl.src) return;
                 if (videoEl.paused) {
@@ -1170,23 +1504,72 @@ app.registerExtension({
                         if (videoEl.currentTime < t0 || videoEl.currentTime >= t1) videoEl.currentTime = t0;
                     }
                     videoEl.play();
-                    playBtn.textContent = "⏸ Pause";
+                    playBtn.textContent = "⏸";
                 } else {
                     videoEl.pause();
-                    playBtn.textContent = "▶ Play";
+                    playBtn.textContent = "▶";
                 }
             };
 
-            videoEl.onloadedmetadata = () => updateTrimVisuals();
+            const stepRefinerFrame = (deltaFrames) => {
+                if (!videoEl.src) return;
+                const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+                if (dur <= 0) return;
+                if (!videoEl.paused) {
+                    videoEl.pause();
+                }
+                const fps = 24;
+                const maxF = Math.max(0, Math.round(dur * fps));
+                const curF = Math.round((videoEl.currentTime || 0) * fps);
+                const nextF = Math.max(0, Math.min(maxF, curF + deltaFrames));
+                const nextT = nextF <= 0 ? 0 : Math.max(0, Math.min(dur, nextF / fps + 1e-4));
+                videoEl.currentTime = nextT;
+                updateRefinerPlayheadReadout(nextT);
+            };
+
+            stepBackBtn.onclick = (e) => {
+                e.stopPropagation();
+                stepRefinerFrame(e.shiftKey ? -5 : -1);
+            };
+            stepFwdBtn.onclick = (e) => {
+                e.stopPropagation();
+                stepRefinerFrame(e.shiftKey ? 5 : 1);
+            };
+            markInBtn.onclick = (e) => {
+                e.stopPropagation();
+                const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+                if (dur <= 0) return;
+                const minGap = Math.max(0.01, 1 / Math.max(1, Math.round(dur * 24)));
+                const frac = Math.max(0, Math.min(1, (videoEl.currentTime || 0) / dur));
+                state.trim_start = Math.max(0, Math.min(frac, state.trim_end - minGap));
+                updateTrimVisuals();
+                updateRefinerPlayheadReadout();
+            };
+            markOutBtn.onclick = (e) => {
+                e.stopPropagation();
+                const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+                if (dur <= 0) return;
+                const minGap = Math.max(0.01, 1 / Math.max(1, Math.round(dur * 24)));
+                const frac = Math.max(0, Math.min(1, (videoEl.currentTime || 0) / dur));
+                state.trim_end = Math.min(1, Math.max(frac, state.trim_start + minGap));
+                updateTrimVisuals();
+                updateRefinerPlayheadReadout();
+            };
+
+            videoEl.onloadedmetadata = () => {
+                updateTrimVisuals();
+                updateRefinerPlayheadReadout();
+            };
             videoEl.ontimeupdate = () => {
                 const dur = videoEl.duration || 0;
                 if (dur > 0) {
                     const frac = videoEl.currentTime / dur;
-                    playhead.style.left = `${Math.max(0, Math.min(1, frac)) * 100}%`;
                     if (!videoEl.paused && frac >= state.trim_end) videoEl.currentTime = state.trim_start * dur;
+                    updateRefinerPlayheadReadout();
                 }
             };
-            videoEl.onpause = () => { playBtn.textContent = "▶ Play"; };
+            videoEl.onseeked = () => updateRefinerPlayheadReadout();
+            videoEl.onpause = () => { playBtn.textContent = "▶"; };
 
             allBtn.onclick = () => { state.trim_start = 0.0; state.trim_end = 1.0; updateTrimVisuals(); };
             snapBtn.onclick = () => { state.snap_grid = !state.snap_grid; updateTrimVisuals(); };
